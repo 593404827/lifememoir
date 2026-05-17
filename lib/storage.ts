@@ -1,9 +1,7 @@
-// File storage utilities - SERVER SIDE ONLY
+// Storage utilities - supports both file system (local) and Vercel KV
 
 import { promises as fs } from "fs";
 import path from "path";
-
-const DATA_DIR = path.join(process.cwd(), "data", "users");
 
 // Message type
 export type Message = {
@@ -21,51 +19,81 @@ export type Preview = {
   createdAt: string;
 };
 
-// Ensure user data directory exists
-export async function ensureUserDataDir(userId: string): Promise<string> {
+// Check if we're running on Vercel
+const isVercel = process.env.VERCEL === "1" || process.env.VERCEL_ENV;
+
+// === File system implementation (local dev) ===
+
+const DATA_DIR = path.join(process.cwd(), "data", "users");
+
+async function ensureUserDataDir(userId: string): Promise<string> {
   const userDir = path.join(DATA_DIR, userId);
   await fs.mkdir(userDir, { recursive: true });
   return userDir;
 }
 
-// Get conversation file path
 function getConversationPath(userId: string): string {
   return path.join(DATA_DIR, userId, "conversation.json");
 }
 
-// Get previews file path
 function getPreviewsPath(userId: string): string {
   return path.join(DATA_DIR, userId, "previews.json");
 }
 
-// Get draft file path
 function getDraftPath(userId: string): string {
   return path.join(DATA_DIR, userId, "draft.md");
 }
 
-// Read conversation history
+// === KV implementation ===
+
+async function getKVClient() {
+  const { createClient } = await import("@vercel/kv");
+  return createClient({
+    url: process.env.KV_REST_API_URL!,
+    token: process.env.KV_REST_API_TOKEN!,
+  });
+}
+
+function getKVKey(type: "conversation" | "previews" | "draft", userId: string): string {
+  return `${type}:${userId}`;
+}
+
+// === Public API ===
+
 export async function readConversation(userId: string): Promise<Message[]> {
-  try {
-    const filePath = getConversationPath(userId);
-    const data = await fs.readFile(filePath, "utf-8");
-    return JSON.parse(data);
-  } catch {
-    // File doesn't exist or is invalid, return empty array
-    return [];
+  if (isVercel) {
+    try {
+      const kv = await getKVClient();
+      const data = await kv.get<Message[]>(getKVKey("conversation", userId));
+      return data || [];
+    } catch {
+      return [];
+    }
+  } else {
+    try {
+      const filePath = getConversationPath(userId);
+      const data = await fs.readFile(filePath, "utf-8");
+      return JSON.parse(data);
+    } catch {
+      return [];
+    }
   }
 }
 
-// Write conversation history
 export async function writeConversation(
   userId: string,
   messages: Message[]
 ): Promise<void> {
-  await ensureUserDataDir(userId);
-  const filePath = getConversationPath(userId);
-  await fs.writeFile(filePath, JSON.stringify(messages, null, 2), "utf-8");
+  if (isVercel) {
+    const kv = await getKVClient();
+    await kv.set(getKVKey("conversation", userId), messages);
+  } else {
+    await ensureUserDataDir(userId);
+    const filePath = getConversationPath(userId);
+    await fs.writeFile(filePath, JSON.stringify(messages, null, 2), "utf-8");
+  }
 }
 
-// Append a message to conversation
 export async function appendConversationMessage(
   userId: string,
   message: Message
@@ -75,47 +103,74 @@ export async function appendConversationMessage(
   await writeConversation(userId, messages);
 }
 
-// Read previews
 export async function readPreviews(userId: string): Promise<Preview[]> {
-  try {
-    const filePath = getPreviewsPath(userId);
-    const data = await fs.readFile(filePath, "utf-8");
-    return JSON.parse(data);
-  } catch {
-    return [];
+  if (isVercel) {
+    try {
+      const kv = await getKVClient();
+      const data = await kv.get<Preview[]>(getKVKey("previews", userId));
+      return data || [];
+    } catch {
+      return [];
+    }
+  } else {
+    try {
+      const filePath = getPreviewsPath(userId);
+      const data = await fs.readFile(filePath, "utf-8");
+      return JSON.parse(data);
+    } catch {
+      return [];
+    }
   }
 }
 
-// Append a preview
 export async function appendPreview(
   userId: string,
   preview: Preview
 ): Promise<void> {
-  await ensureUserDataDir(userId);
-  const previews = await readPreviews(userId);
-  previews.push(preview);
-  const filePath = getPreviewsPath(userId);
-  await fs.writeFile(filePath, JSON.stringify(previews, null, 2), "utf-8");
-}
-
-// Read draft
-export async function readDraft(userId: string): Promise<string> {
-  try {
-    const filePath = getDraftPath(userId);
-    return await fs.readFile(filePath, "utf-8");
-  } catch {
-    return "";
+  if (isVercel) {
+    const previews = await readPreviews(userId);
+    previews.push(preview);
+    const kv = await getKVClient();
+    await kv.set(getKVKey("previews", userId), previews);
+  } else {
+    await ensureUserDataDir(userId);
+    const previews = await readPreviews(userId);
+    previews.push(preview);
+    const filePath = getPreviewsPath(userId);
+    await fs.writeFile(filePath, JSON.stringify(previews, null, 2), "utf-8");
   }
 }
 
-// Write draft
-export async function writeDraft(userId: string, content: string): Promise<void> {
-  await ensureUserDataDir(userId);
-  const filePath = getDraftPath(userId);
-  await fs.writeFile(filePath, content, "utf-8");
+export async function readDraft(userId: string): Promise<string> {
+  if (isVercel) {
+    try {
+      const kv = await getKVClient();
+      const data = await kv.get<string>(getKVKey("draft", userId));
+      return data || "";
+    } catch {
+      return "";
+    }
+  } else {
+    try {
+      const filePath = getDraftPath(userId);
+      return await fs.readFile(filePath, "utf-8");
+    } catch {
+      return "";
+    }
+  }
 }
 
-// Delete a specific message from conversation
+export async function writeDraft(userId: string, content: string): Promise<void> {
+  if (isVercel) {
+    const kv = await getKVClient();
+    await kv.set(getKVKey("draft", userId), content);
+  } else {
+    await ensureUserDataDir(userId);
+    const filePath = getDraftPath(userId);
+    await fs.writeFile(filePath, content, "utf-8");
+  }
+}
+
 export async function deleteMessage(
   userId: string,
   messageId: string
@@ -124,7 +179,6 @@ export async function deleteMessage(
     const messages = await readConversation(userId);
     const filteredMessages = messages.filter((m) => m.id !== messageId);
     
-    // If no message was removed, return false
     if (filteredMessages.length === messages.length) {
       return false;
     }
